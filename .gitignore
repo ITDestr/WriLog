@@ -2,3 +2,6 @@
 *.log
 *.out
 *.tmp
+*.dSYM/
+/main
+/logger_tests

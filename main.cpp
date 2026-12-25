@@ -25,13 +25,13 @@ int main(void) {
     {
         auto outer_scope = logger.with_scope({{"request_id", "req_123"}, {"user", "bob"}});
         logger.info("Scoped message with tags")
-              .field("action", std::string("login"))
+              .field("action", "login")
               .tag("status", "success");
 
         {
             auto inner_scope = logger.with_scope({{"operation", "fetch_data"}, {"request_id", "req_456"}});
 
-            auto nested_timer = logger.profile("nested_operation", util::LogLevel::DEBUG)
+            auto nested_timer = logger.profile("nested_operation")
                                     .tag("operation", "fetch_data")
                                     .field("data_size", 2048);
             // Simulate nested operation
@@ -39,7 +39,7 @@ int main(void) {
         }
 
         logger.info("Back to outer scope")
-              .field("outer_action", std::string("complete"))
+              .field("outer_action", "complete")
               .tag("outer_status", "done");
     }
 

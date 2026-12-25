@@ -1,8 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdint>
+#include <ctime>
 #include <format>
 #include <functional>
 #include <map>
@@ -13,6 +18,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 #include <typeinfo>
@@ -36,6 +43,12 @@ enum class FormatType {
     TEXT,
     JSON,
     CSV
+};
+
+// What to do with a new message when the queue is full
+enum class OverflowPolicy {
+    BLOCK,  // Wait for a free place: no message is lost
+    DROP    // Discard the new message: the caller never waits (see dropped_count())
 };
 
 // Sampling strategies
@@ -79,6 +92,8 @@ inline const LevelMetadata& get_level_metadata(LogLevel level) noexcept {
             return metadata;
         }
     }
+    static const LevelMetadata unknown{"UNKNOWN", "", -1};
+    return unknown;
 }
 
 inline constexpr std::string_view color_reset() noexcept { 
@@ -99,30 +114,125 @@ struct SamplingConfig {
         : type(t), every_nth(n), min_level(lvl) {}
 };
 
-// Typed field value that can hold different types
+// Typed field value that can hold different types.
+// Text is always copied: the record is written later, by another thread.
 using FieldValue = std::variant<
     int, int64_t, uint32_t, uint64_t,
     float, double, 
     bool, 
-    std::string, 
-    std::string_view
+    std::string
 >;
 
-// Helper to convert FieldValue to string for TEXT format
-// TODO: Add generic to_string conversion for all types
+// Converts any number, bool or text, string literals included, to a FieldValue
+template<typename T>
+FieldValue make_field_value(T&& value) {
+    using D = std::decay_t<T>;
+    if constexpr (std::is_same_v<D, FieldValue> || std::is_same_v<D, std::string>) {
+        return FieldValue(std::forward<T>(value));
+    } else if constexpr (std::is_same_v<D, bool>) {
+        return FieldValue(value);
+    } else if constexpr (std::is_same_v<D, char>) {
+        return FieldValue(std::string(1, value));
+    } else if constexpr (std::is_integral_v<D>) {
+        // The size decides, because long and long long differ between systems
+        if constexpr (std::is_signed_v<D>) {
+            return FieldValue(static_cast<std::conditional_t<sizeof(D) <= sizeof(int), int, int64_t>>(value));
+        } else {
+            return FieldValue(static_cast<std::conditional_t<sizeof(D) <= sizeof(uint32_t), uint32_t, uint64_t>>(value));
+        }
+    } else if constexpr (std::is_same_v<D, float>) {
+        return FieldValue(value);
+    } else if constexpr (std::is_floating_point_v<D>) {
+        return FieldValue(static_cast<double>(value));
+    } else {
+        static_assert(std::is_convertible_v<const D&, std::string_view>,
+                      "A field must be a number, a bool or a text");
+        if constexpr (std::is_pointer_v<std::remove_cvref_t<T>>) {
+            if (value == nullptr) return FieldValue(std::string("null"));
+        }
+        return FieldValue(std::string(std::string_view(value)));
+    }
+}
+
+inline std::string escape_json_string(std::string_view input) {
+    std::string result;
+    result.reserve(input.size() + 8);
+    
+    for (char c : input) {
+        switch (c) {
+            case '"':  result += "\\\""; break;
+            case '\\': result += "\\\\"; break;
+            case '\b': result += "\\b";  break;
+            case '\f': result += "\\f";  break;
+            case '\n': result += "\\n";  break;
+            case '\r': result += "\\r";  break;
+            case '\t': result += "\\t";  break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    result += std::format("\\u{:04x}", static_cast<unsigned int>(c));
+                } else {
+                    result += c;
+                }
+                break;
+        }
+    }
+    
+    return result;
+}
+
+inline std::string escape_csv_string(std::string_view input) {
+    std::string result;
+    result.reserve(input.size() + 8);
+    
+    for (char c : input) {
+        if (c == '"') {
+            result += "\"\"";  // Escape quotes in CSV
+        } else {
+            result += c;
+        }
+    }
+    
+    return result;
+}
+
+// One record must stay on one line. Without this, a text with a new line can create
+// a line that looks like a real log entry, and terminal codes can hide other entries.
+inline std::string escape_text(std::string_view input) {
+    const auto is_control = [](char c) {
+        const auto byte = static_cast<unsigned char>(c);
+        return (byte < 0x20 && c != '\t') || byte == 0x7f;
+    };
+    // Almost all texts need no change
+    if (std::ranges::none_of(input, is_control)) return std::string(input);
+    
+    std::string result;
+    result.reserve(input.size() + 8);
+    
+    for (char c : input) {
+        if (c == '\n') {
+            result += "\\n";
+        } else if (c == '\r') {
+            result += "\\r";
+        } else if (is_control(c)) {
+            result += std::format("\\x{:02x}", static_cast<unsigned int>(static_cast<unsigned char>(c)));
+        } else {
+            result += c;
+        }
+    }
+    
+    return result;
+}
+
+// Helper to convert FieldValue to string for TEXT and CSV formats
 inline std::string field_value_to_string(const FieldValue& value) {
     return std::visit([](const auto& v) -> std::string {
         using T = std::decay_t<decltype(v)>;
         if constexpr (std::is_same_v<T, std::string>) {
             return v;
-        } else if constexpr (std::is_same_v<T, std::string_view>) {
-            return std::string(v);
         } else if constexpr (std::is_same_v<T, bool>) {
             return v ? "true" : "false";
-        } else if constexpr (std::is_arithmetic_v<T>) {
-            return std::to_string(v);
         } else {
-            return "unknown_type";
+            return std::to_string(v);
         }
     }, value);
 }
@@ -132,15 +242,14 @@ inline std::string field_value_to_json(const FieldValue& value) {
     return std::visit([](const auto& v) -> std::string {
         using T = std::decay_t<decltype(v)>;
         if constexpr (std::is_same_v<T, std::string>) {
-            return "\"" + v + "\"";  // TODO: Add proper JSON escaping
-        } else if constexpr (std::is_same_v<T, std::string_view>) {
-            return "\"" + std::string(v) + "\"";
+            return "\"" + escape_json_string(v) + "\"";
         } else if constexpr (std::is_same_v<T, bool>) {
             return v ? "true" : "false";
-        } else if constexpr (std::is_arithmetic_v<T>) {
-            return std::to_string(v);
         } else {
-            return "\"unknown_type\"";
+            if constexpr (std::is_floating_point_v<T>) {
+                if (!std::isfinite(v)) return "null";  // JSON has no NaN and no infinity
+            }
+            return std::to_string(v);
         }
     }, value);
 }
@@ -216,7 +325,7 @@ public:
     
     template<typename T>
     ProfileTimer&& field(const std::string& key, T&& value) && {
-        fields_[key] = FieldValue(std::forward<T>(value));
+        fields_[key] = make_field_value(std::forward<T>(value));
         return std::move(*this);
     }
     
@@ -228,19 +337,19 @@ public:
     
     template<typename T>
     ProfileTimer& field(const std::string& key, T&& value) & {
-        fields_[key] = FieldValue(std::forward<T>(value));
+        fields_[key] = make_field_value(std::forward<T>(value));
         return *this;
     }
     
     ~ProfileTimer() {
-        if (logger_ == nullptr) return;
+        if (logger_ == nullptr || !logger_->is_enabled(level_)) return;
         
         auto duration = std::chrono::steady_clock::now() - start_;
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(duration);
         
         // Create log entry with profiling info
-        auto entry = logger_->create_log_entry_direct(level_, 
-            "Operation '{}' completed in {}ms", operation_, ms.count());
+        LogEntryBuilder<CompileTimeMinLevel> entry(logger_, level_,
+            std::format("Operation '{}' completed in {}ms", operation_, ms.count()));
         
         // Apply accumulated tags and fields
         for (const auto& [k, v] : tags_) {
@@ -279,33 +388,55 @@ private:
     std::map<std::string, FieldValue> fields_;
 };
 
-// Scoped tag manager
+// Tags that apply while this object exists, only to the messages of the thread that created it.
+// The thread keeps a weak reference: when the object is destroyed, its tags stop applying.
 template<LogLevel CompileTimeMinLevel>
 class ScopedTags {
 public:
-    ScopedTags(Logger<CompileTimeMinLevel>* logger, std::map<std::string, std::string> tags)
-        : logger_(logger), tags_(std::move(tags)) {
-        logger_->push_scoped_tags(tags_);
-    }
-    
-    ~ScopedTags() {
-        if (logger_) {
-            logger_->pop_scoped_tags(tags_);
-        }
+    ScopedTags(const Logger<CompileTimeMinLevel>* logger, std::map<std::string, std::string> tags)
+        : scope_(std::make_shared<const Scope>(logger, std::move(tags))) {
+        remove_closed_scopes();
+        thread_scopes().push_back(scope_);
     }
     
     // Non-copyable, movable
     ScopedTags(const ScopedTags&) = delete;
     ScopedTags& operator=(const ScopedTags&) = delete;
-    ScopedTags(ScopedTags&& other) noexcept 
-        : logger_(other.logger_), tags_(std::move(other.tags_)) {
-        other.logger_ = nullptr;
-    }
+    ScopedTags(ScopedTags&&) noexcept = default;
     ScopedTags& operator=(ScopedTags&&) = delete;
+    
+    // Adds the tags of the open scopes of this thread: the innermost wins
+    static void apply(const Logger<CompileTimeMinLevel>* logger, std::map<std::string, std::string>& tags) {
+        if (thread_scopes().empty()) return;
+        remove_closed_scopes();
+        for (const auto& weak_scope : thread_scopes()) {
+            const auto scope = weak_scope.lock();
+            if (!scope || scope->logger != logger) continue;
+            for (const auto& [key, value] : scope->tags) {
+                tags[key] = value;
+            }
+        }
+    }
 
 private:
-    Logger<CompileTimeMinLevel>* logger_;
-    std::map<std::string, std::string> tags_;
+    struct Scope {
+        const Logger<CompileTimeMinLevel>* logger;
+        std::map<std::string, std::string> tags;
+        
+        Scope(const Logger<CompileTimeMinLevel>* l, std::map<std::string, std::string> t)
+            : logger(l), tags(std::move(t)) {}
+    };
+    
+    static std::vector<std::weak_ptr<const Scope>>& thread_scopes() {
+        static thread_local std::vector<std::weak_ptr<const Scope>> scopes;
+        return scopes;
+    }
+    
+    static void remove_closed_scopes() {
+        std::erase_if(thread_scopes(), [](const auto& scope) { return scope.expired(); });
+    }
+    
+    std::shared_ptr<const Scope> scope_;
 };
 
 // Builder pattern for constructing log entries with optional tags and fields
@@ -326,7 +457,7 @@ public:
     // Add a typed field to this log entry
     template<typename T>
     LogEntryBuilder& field(const std::string& key, T&& value) {
-        record_.fields.emplace(key, FieldValue(std::forward<T>(value)));
+        record_.fields.emplace(key, make_field_value(std::forward<T>(value)));
         return *this;
     }
     
@@ -389,8 +520,11 @@ public:
     // Non-copyable, movable
     LogEntryBuilder(const LogEntryBuilder&) = delete;
     LogEntryBuilder& operator=(const LogEntryBuilder&) = delete;
-    LogEntryBuilder(LogEntryBuilder&&) = default;
-    LogEntryBuilder& operator=(LogEntryBuilder&&) = default;
+    LogEntryBuilder(LogEntryBuilder&& other) noexcept
+        : logger_(std::exchange(other.logger_, nullptr))  // Prevent double logging
+        , record_(std::move(other.record_))
+    {}
+    LogEntryBuilder& operator=(LogEntryBuilder&&) = delete;
 
 private:
     Logger<CompileTimeMinLevel>* logger_;
@@ -421,13 +555,13 @@ public:
     explicit Logger(std::string name) 
         : name_(std::move(name))
         , runtime_min_level_(CompileTimeMinLevel)
-        , shutdown_requested_(false)
+        , pattern_("[{timestamp}] {color}{level}{color_reset} [{logger}] {message}{tags}") // Default pattern
         , sampling_counter_(0)
         , rng_(std::random_device{}())
-        , pattern_("[{timestamp}] {color}{level}{color_reset} [{logger}] {message}{tags}") // Default pattern
     {
         // Start background worker thread
         worker_thread_ = std::thread([this] { process_log_queue(); });
+        worker_id_ = worker_thread_.get_id();
         add_default_sink();
     }
     
@@ -435,16 +569,36 @@ public:
         shutdown();
     }
     
-    // Non-copyable, movable
+    // Neither copyable nor movable: the worker thread points to this object
     Logger(const Logger&) = delete;
     Logger& operator=(const Logger&) = delete;
-    Logger(Logger&&) = default;
-    Logger& operator=(Logger&&) = default;
 
     // Configuration methods
+    
+    // It cannot go below CompileTimeMinLevel: those messages are not in the program
     Logger& set_level(LogLevel level) {
         runtime_min_level_.store(level, std::memory_order_relaxed);
         return *this;
+    }
+    
+    bool is_enabled(LogLevel level) const noexcept {
+        return level >= CompileTimeMinLevel && level >= runtime_min_level_.load(std::memory_order_relaxed);
+    }
+    
+    // Limits the messages that wait in the queue, and so the memory they use
+    Logger& set_queue_limit(std::size_t max_messages, OverflowPolicy policy = OverflowPolicy::BLOCK) {
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            queue_limit_ = std::max<std::size_t>(max_messages, 1);
+            overflow_policy_ = policy;
+        }
+        space_condition_.notify_all();
+        return *this;
+    }
+    
+    // Messages lost because the queue was full (OverflowPolicy::DROP) or after shutdown()
+    std::size_t dropped_count() const noexcept {
+        return dropped_.load(std::memory_order_relaxed);
     }
     
     // Pattern-based formatting
@@ -488,51 +642,13 @@ public:
     }
     
     Logger& set_sampling(SamplingConfig config) {
+        std::lock_guard<std::mutex> lock(sampling_mutex_);
         global_sampling_ = config;
         return *this;
     }
     
     // TODO: Add content-based filtering
     // TODO: Add adaptive sampling based on load
-    
-    // Internal methods for scoped tags
-    void push_scoped_tags(const std::map<std::string, std::string>& tags) {
-        std::lock_guard<std::mutex> lock(scoped_tags_mutex_);
-        for (const auto& [key, value] : tags) {
-            scoped_tags_stack_.push_back({key, value});
-        }
-    }
-    
-    void pop_scoped_tags(const std::map<std::string, std::string>& tags) {
-        std::lock_guard<std::mutex> lock(scoped_tags_mutex_);
-        for (auto it = scoped_tags_stack_.rbegin(); it != scoped_tags_stack_.rend();) {
-            bool found = false;
-            for (const auto& [key, value] : tags) {
-                if (it->first == key && it->second == value) {
-                    it = std::make_reverse_iterator(scoped_tags_stack_.erase(std::next(it).base()));
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) ++it;
-        }
-    }
-    
-    // Internal method for ProfileTimer
-    LogEntryBuilder<CompileTimeMinLevel> create_log_entry_direct(LogLevel level, const std::string& message) {
-        return LogEntryBuilder<CompileTimeMinLevel>(this, level, message);
-    }
-    
-    template<typename... Args>
-    LogEntryBuilder<CompileTimeMinLevel> create_log_entry_direct(LogLevel level, std::string_view fmt, Args&&... args) {
-        std::string formatted_message;
-        try {
-            formatted_message = std::vformat(fmt, std::make_format_args(args...));
-        } catch (const std::exception&) {
-            formatted_message = std::string(fmt);
-        }
-        return LogEntryBuilder<CompileTimeMinLevel>(this, level, std::move(formatted_message));
-    }
     
     // Internal method called by LogEntryBuilder destructor
     void enqueue_log_record(LogRecord record) {
@@ -559,13 +675,8 @@ public:
             }
         }
         
-        // Add scoped tags (overwrite static/global if same key)
-        {
-            std::lock_guard<std::mutex> lock(scoped_tags_mutex_);
-            for (const auto& [key, value] : scoped_tags_stack_) {
-                final_tags[key] = value;
-            }
-        }
+        // Add the scoped tags of this thread (overwrite static/global if same key)
+        ScopedTagsType::apply(this, final_tags);
         
         // Finally, add per-message tags
         for (const auto& [key, value] : record.tags) {
@@ -577,15 +688,30 @@ public:
         
         // Enqueue for async processing
         {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            // A sink that logs runs in the worker thread, which must never wait for itself
+            if (log_queue_.size() >= queue_limit_ && std::this_thread::get_id() != worker_id_) {
+                if (overflow_policy_ == OverflowPolicy::DROP) {
+                    dropped_.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                space_condition_.wait(lock, [this] {
+                    return shutdown_requested_ || log_queue_.size() < queue_limit_;
+                });
+            }
+            if (shutdown_requested_) {
+                dropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             log_queue_.push(std::move(record));
+            ++enqueued_;
         }
         queue_condition_.notify_one();
     }
     
     // Logging methods with compile-time level filtering
     template<typename... Args>
-    auto trace(std::string_view fmt, Args&&... args) {
+    auto trace(std::format_string<Args...> fmt, Args&&... args) {
         if constexpr (static_cast<int>(LogLevel::TRACE) < static_cast<int>(CompileTimeMinLevel)) {
             return DummyLogEntryBuilder{};
         } else {
@@ -594,7 +720,7 @@ public:
     }
     
     template<typename... Args>
-    auto debug(std::string_view fmt, Args&&... args) {
+    auto debug(std::format_string<Args...> fmt, Args&&... args) {
         if constexpr (static_cast<int>(LogLevel::DEBUG) < static_cast<int>(CompileTimeMinLevel)) {
             return DummyLogEntryBuilder{};
         } else {
@@ -603,7 +729,7 @@ public:
     }
     
     template<typename... Args>
-    auto info(std::string_view fmt, Args&&... args) {
+    auto info(std::format_string<Args...> fmt, Args&&... args) {
         if constexpr (static_cast<int>(LogLevel::INFO) < static_cast<int>(CompileTimeMinLevel)) {
             return DummyLogEntryBuilder{};
         } else {
@@ -612,7 +738,7 @@ public:
     }
     
     template<typename... Args>
-    auto warn(std::string_view fmt, Args&&... args) {
+    auto warn(std::format_string<Args...> fmt, Args&&... args) {
         if constexpr (static_cast<int>(LogLevel::WARN) < static_cast<int>(CompileTimeMinLevel)) {
             return DummyLogEntryBuilder{};
         } else {
@@ -621,7 +747,7 @@ public:
     }
     
     template<typename... Args>
-    auto error(std::string_view fmt, Args&&... args) {
+    auto error(std::format_string<Args...> fmt, Args&&... args) {
         if constexpr (static_cast<int>(LogLevel::ERROR) < static_cast<int>(CompileTimeMinLevel)) {
             return DummyLogEntryBuilder{};
         } else {
@@ -630,7 +756,7 @@ public:
     }
     
     template<typename... Args>
-    auto fatal(std::string_view fmt, Args&&... args) {
+    auto fatal(std::format_string<Args...> fmt, Args&&... args) {
         if constexpr (static_cast<int>(LogLevel::FATAL) < static_cast<int>(CompileTimeMinLevel)) {
             return DummyLogEntryBuilder{};
         } else {
@@ -638,20 +764,33 @@ public:
         }
     }
     
+    // Waits until all the messages logged so far are in the sinks
+    void flush() {
+        // The worker thread cannot wait for itself
+        if (std::this_thread::get_id() == worker_id_) return;
+        std::unique_lock<std::mutex> lock(queue_mutex_);
+        const auto target = enqueued_;
+        processed_condition_.wait(lock, [this, target] { return processed_ >= target; });
+    }
+    
     // Manual shutdown (called automatically by destructor)
     void shutdown() {
-        if (!shutdown_requested_.exchange(true)) {
-            queue_condition_.notify_all();
-            if (worker_thread_.joinable()) {
-                worker_thread_.join();
-            }
+        {
+            // With the lock, the worker cannot miss the notification
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            if (shutdown_requested_) return;
+            shutdown_requested_ = true;
+        }
+        queue_condition_.notify_all();
+        space_condition_.notify_all();
+        if (worker_thread_.joinable()) {
+            worker_thread_.join();
         }
     }
 
 private:
     std::string name_;
     std::atomic<LogLevel> runtime_min_level_;
-    std::atomic<bool> shutdown_requested_;
     
     // Pattern formatting
     std::string pattern_;
@@ -663,10 +802,6 @@ private:
     // Static tags applied to all log records
     std::map<std::string, std::string> static_tags_;
     mutable std::mutex static_tags_mutex_;
-    
-    // Scoped tags stack (RAII-managed)
-    std::vector<std::pair<std::string, std::string>> scoped_tags_stack_;
-    mutable std::mutex scoped_tags_mutex_;
     
     // Output sinks with format specifications
     std::vector<FormattedSink> sinks_;
@@ -680,25 +815,36 @@ private:
     
     // Async processing queue
     // TODO: Replace with lock-free queue for better performance
+    static constexpr std::size_t DEFAULT_QUEUE_LIMIT = 65536;
+    
     std::queue<LogRecord> log_queue_;
-    mutable std::mutex queue_mutex_;
-    std::condition_variable queue_condition_;
+    std::size_t queue_limit_ = DEFAULT_QUEUE_LIMIT;
+    OverflowPolicy overflow_policy_ = OverflowPolicy::BLOCK;
+    uint64_t enqueued_ = 0;
+    uint64_t processed_ = 0;
+    bool shutdown_requested_ = false;
+    mutable std::mutex queue_mutex_;  // Protects all the members above
+    std::condition_variable queue_condition_;      // New message or shutdown
+    std::condition_variable space_condition_;      // Free place in the queue
+    std::condition_variable processed_condition_;  // Message written
+    std::atomic<std::size_t> dropped_{0};
     std::thread worker_thread_;
+    std::thread::id worker_id_;  // It stays valid after join()
     
     template<typename... Args>
-    LogEntryBuilder<CompileTimeMinLevel> create_log_entry(LogLevel level, std::string_view fmt, Args&&... args) {
+    LogEntryBuilder<CompileTimeMinLevel> create_log_entry(LogLevel level, std::format_string<Args...> fmt, Args&&... args) {
         // Check runtime level filter
-        if (static_cast<int>(level) < static_cast<int>(runtime_min_level_.load(std::memory_order_relaxed))) {
+        if (!is_enabled(level)) {
             return LogEntryBuilder<CompileTimeMinLevel>{nullptr, level, std::string()};
         }
         
         // Format message
         std::string formatted_message;
         try {
-            formatted_message = std::vformat(fmt, std::make_format_args(args...));
+            formatted_message = std::format(fmt, std::forward<Args>(args)...);
         } catch (const std::exception&) {
-            // Fallback to raw format string if formatting fails
-            formatted_message = std::string(fmt);
+            // The compiler checks the format, but the formatter of a custom type can still fail
+            formatted_message = std::string(fmt.get());
         }
         
         return LogEntryBuilder<CompileTimeMinLevel>{this, level, std::move(formatted_message)};
@@ -706,9 +852,11 @@ private:
     
     bool should_sample(const LogRecord& record) {
         // Check per-message sampling first
-        const auto& sampling = (record.sampling.type != SamplingType::NONE) 
-                              ? record.sampling 
-                              : global_sampling_;
+        SamplingConfig sampling = record.sampling;
+        std::lock_guard<std::mutex> lock(sampling_mutex_);
+        if (sampling.type == SamplingType::NONE) {
+            sampling = global_sampling_;
+        }
         
         if (sampling.type == SamplingType::NONE) {
             return true;
@@ -718,8 +866,6 @@ private:
         if (static_cast<int>(record.level) < static_cast<int>(sampling.min_level)) {
             return true;
         }
-        
-        std::lock_guard<std::mutex> lock(sampling_mutex_);
         
         switch (sampling.type) {
             case SamplingType::RANDOM: {
@@ -742,23 +888,29 @@ private:
             
             // Wait for records or shutdown
             queue_condition_.wait(lock, [this] {
-                return shutdown_requested_.load() || !log_queue_.empty();
+                return shutdown_requested_ || !log_queue_.empty();
             });
             
             // Process all available records
             while (!log_queue_.empty()) {
                 LogRecord record = std::move(log_queue_.front());
                 log_queue_.pop();
+                // Wake up the callers that wait for a place only when the queue is half empty:
+                // one place at a time, the threads would stop and start again at each message
+                const bool has_space = log_queue_.size() == queue_limit_ / 2;
                 lock.unlock();
+                if (has_space) space_condition_.notify_all();
                 
                 // Format and output the record to all sinks
                 output_to_sinks(record);
                 
                 lock.lock();
+                ++processed_;
+                processed_condition_.notify_all();
             }
             
             // Exit if shutdown was requested and queue is empty
-            if (shutdown_requested_.load()) {
+            if (shutdown_requested_) {
                 break;
             }
         }
@@ -811,50 +963,48 @@ private:
         char timestamp_buffer[32] = {0};
         std::strftime(timestamp_buffer, sizeof(timestamp_buffer), "%Y-%m-%d %H:%M:%S", &tm_val);
         
-        std::string result = pattern;
-        
-        // Replace pattern placeholders
-        replace_all(result, "{timestamp}", timestamp_buffer);
-        replace_all(result, "{level}", std::string(metadata.name));
-        replace_all(result, "{color}", std::string(metadata.color_code));        // ADDED: Color support
-        replace_all(result, "{color_reset}", std::string(color_reset()));        // ADDED: Color reset
-        replace_all(result, "{logger}", name_);
-        replace_all(result, "{message}", record.get_message_string());
-        
-        // Add fields and tags
         std::string fields_tags;
-        if (!record.fields.empty() || !record.tags.empty()) {
-            fields_tags += " {";
-            bool first = true;
-            
-            // Add fields first
-            for (const auto& [key, value] : record.fields) {
-                if (!first) fields_tags += ", ";
-                fields_tags += key + "=" + field_value_to_string(value);
-                first = false;
-            }
-            
-            // Add tags
-            for (const auto& [key, value] : record.tags) {
-                if (!first) fields_tags += ", ";
-                fields_tags += key + "=" + value;
-                first = false;
-            }
-            
-            fields_tags += "}";
+        for (const auto& [key, value] : record.fields) {
+            fields_tags += fields_tags.empty() ? " {" : ", ";
+            fields_tags += escape_text(key) + "=" + escape_text(field_value_to_string(value));
         }
+        for (const auto& [key, value] : record.tags) {
+            fields_tags += fields_tags.empty() ? " {" : ", ";
+            fields_tags += escape_text(key) + "=" + escape_text(value);
+        }
+        if (!fields_tags.empty()) fields_tags += "}";
         
-        replace_all(result, "{tags}", fields_tags);
+        const std::array<std::pair<std::string_view, std::string>, 7> placeholders{{
+            {"{timestamp}", timestamp_buffer},
+            {"{level}", std::string(metadata.name)},
+            {"{color}", std::string(metadata.color_code)},
+            {"{color_reset}", std::string(color_reset())},
+            {"{logger}", escape_text(name_)},
+            {"{message}", escape_text(record.get_message_string())},
+            {"{tags}", std::move(fields_tags)},
+        }};
         
+        // Read the pattern once, from left to right: a placeholder inside a message is only text
+        std::string result;
+        std::string_view rest = pattern;
+        while (!rest.empty()) {
+            const auto plain = std::min(rest.find('{'), rest.size());
+            result += rest.substr(0, plain);
+            rest.remove_prefix(plain);
+            if (rest.empty()) break;
+            
+            const auto found = std::ranges::find_if(placeholders, [&](const auto& placeholder) {
+                return rest.starts_with(placeholder.first);
+            });
+            if (found != placeholders.end()) {
+                result += found->second;
+                rest.remove_prefix(found->first.size());
+            } else {
+                result += rest.front();
+                rest.remove_prefix(1);
+            }
+        }
         return result;
-    }
-    
-    void replace_all(std::string& str, const std::string& from, const std::string& to) {
-        size_t start_pos = 0;
-        while ((start_pos = str.find(from, start_pos)) != std::string::npos) {
-            str.replace(start_pos, from.length(), to);
-            start_pos += to.length();
-        }
     }
     
     std::string format_json(const LogRecord& record) {
@@ -914,67 +1064,31 @@ private:
         char timestamp_buffer[32] = {0};
         std::strftime(timestamp_buffer, sizeof(timestamp_buffer), "%Y-%m-%d %H:%M:%S", &tm_val);
         
+        // Quotes only when the name needs them
+        const std::string csv_name = name_.find_first_of(",\"\r\n") == std::string::npos
+            ? name_
+            : "\"" + escape_csv_string(name_) + "\"";
+        
         // CSV format: timestamp,level,logger,message,fields_and_tags
         std::string result = std::format("{},{},{},\"{}\",\"",
             timestamp_buffer,
             metadata.name,
-            name_,
+            csv_name,
             escape_csv_string(record.get_message_string()));
         
         // Add fields and tags as combined CSV field
         bool first = true;
         for (const auto& [key, value] : record.fields) {
             if (!first) result += ",";
-            result += key + "=" + field_value_to_string(value);
+            result += escape_csv_string(key + "=" + field_value_to_string(value));
             first = false;
         }
         for (const auto& [key, value] : record.tags) {
             if (!first) result += ",";
-            result += key + "=" + value;
+            result += escape_csv_string(key + "=" + value);
             first = false;
         }
         result += "\"";
-        
-        return result;
-    }
-    
-    std::string escape_json_string(const std::string& input) {
-        std::string result;
-        result.reserve(input.size() * 2); // Worst case estimate
-        
-        for (char c : input) {
-            switch (c) {
-                case '"':  result += "\\\""; break;
-                case '\\': result += "\\\\"; break;
-                case '\b': result += "\\b";  break;
-                case '\f': result += "\\f";  break;
-                case '\n': result += "\\n";  break;
-                case '\r': result += "\\r";  break;
-                case '\t': result += "\\t";  break;
-                default:
-                    if (c >= 0 && c < 0x20) {
-                        result += std::format("\\u{:04x}", static_cast<unsigned char>(c));
-                    } else {
-                        result += c;
-                    }
-                    break;
-            }
-        }
-        
-        return result;
-    }
-    
-    std::string escape_csv_string(const std::string& input) {
-        std::string result;
-        result.reserve(input.size() * 2);
-        
-        for (char c : input) {
-            if (c == '"') {
-                result += "\"\"";  // Escape quotes in CSV
-            } else {
-                result += c;
-            }
-        }
         
         return result;
     }

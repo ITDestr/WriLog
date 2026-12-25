@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: GCC, os: ubuntu-24.04, cxx: g++, flags: -O2 -Werror }
+          - { name: Clang, os: ubuntu-24.04, cxx: clang++, flags: -O2 -Werror }
+          - { name: Apple Clang, os: macos-latest, cxx: clang++, flags: -O2 -Werror }
+          - { name: Address and undefined behaviour, os: ubuntu-24.04, cxx: g++, flags: "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" }
+          - { name: Threads, os: ubuntu-24.04, cxx: g++, flags: "-O1 -g -fsanitize=thread" }
+    steps:
+      - uses: actions/checkout@v7
+      - run: make CXX="${{ matrix.cxx }}" CXXFLAGS="${{ matrix.flags }}"
+      - run: make run CXX="${{ matrix.cxx }}" CXXFLAGS="${{ matrix.flags }}"
