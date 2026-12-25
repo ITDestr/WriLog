@@ -1,0 +1,35 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: GCC, os: ubuntu-24.04, cxx: g++, flags: -O2 -Werror }
+          - { name: Clang, os: ubuntu-24.04, cxx: clang++, flags: -O2 -Werror }
+          - { name: Apple Clang, os: macos-latest, cxx: clang++, flags: -O2 -Werror }
+          - { name: Address and undefined behaviour, os: ubuntu-24.04, cxx: g++, flags: "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" }
+          - { name: Threads, os: ubuntu-24.04, cxx: g++, flags: "-O1 -g -fsanitize=thread" }
+    steps:
+      - uses: actions/checkout@v7
+      - run: make CXX="${{ matrix.cxx }}" CXXFLAGS="${{ matrix.flags }}"
+      # The loggers write to stderr, also a line of 1 MB that GitHub takes minutes to show:
+      # keep it in a file, and show its end only when something fails
+      - run: ./logger_tests 2> errors.log || { tail -n 80 errors.log | cut -c 1-300; exit 1; }

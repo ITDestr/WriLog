@@ -6,9 +6,11 @@ It offers a flexible tagging system with global, static, scoped and per‑messag
 
 ## Features
 
-- **Asynchronous logging** – messages are queued and processed in a background thread so that the application threads are not blocked while writing logs.
+- **Asynchronous logging** – messages are queued and written by a background thread, so that the application does not wait for a slow destination.  The queue has a limit, and `flush()` waits until everything is written.
 - **Structured logging** – attach arbitrary key/value pairs as typed fields or tags to each log entry.  Fields preserve numeric and boolean types in JSON, while tags are always strings.
-- **Flexible output formats** – built‑in sinks support.  You can add your own sinks (for example, write to files, sockets or in‑memory buffers) and specify the output format per sink.
+- **Checked format strings** – a wrong `{}` is an error when you compile, not a wrong line in the log.
+- **One record, one line** – in text output, new lines and terminal codes inside messages are escaped, so that a text from a user cannot create a false entry.
+- **Flexible output formats** – text, JSON and CSV.  You can add your own sinks (for example, write to files, sockets or in‑memory buffers) and specify the output format per sink.
 - **RAII profiling** – measure the duration of a scoped operation and automatically log it on destruction, with support for additional fields and tags.
 - **Sampling** – built‑in random and deterministic sampling allows you to reduce log volume by dropping a fraction of messages, either globally or per log call.
 - **Custom patterns** – define your own text formatting pattern using placeholders such as `{timestamp}`, `{level}`, `{logger}`, `{message}` and `{tags}`.
@@ -68,11 +70,25 @@ Compile and run this program to see messages printed to the standard error strea
 
 ### Log levels
 
-Log levels are defined by the `LogLevel` enum: `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` and `FATAL`.  When instantiating a `Logger` you provide a compile‑time minimum level (default is `INFO`).  Messages below this level are compiled out entirely.  At run time you can call `set_level()` to raise or lower the threshold:
+Log levels are defined by the `LogLevel` enum: `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` and `FATAL`.  When instantiating a `Logger` you provide a compile‑time minimum level (default is `INFO`).  Messages below this level are not in the compiled program.  At run time you can call `set_level()` to change the threshold, but never below the compile‑time level:
 
 ```cpp
-util::Logger<util::LogLevel::INFO> logger("module");
-logger.set_level(util::LogLevel::DEBUG); // allow DEBUG and above
+util::Logger<util::LogLevel::DEBUG> logger("module"); // DEBUG and above are in the program
+logger.set_level(util::LogLevel::WARN);  // show WARN and above
+logger.set_level(util::LogLevel::DEBUG); // show DEBUG and above again
+```
+
+The format string must be known at compile time.  To log a text that you have only at run time, pass it as an argument: `logger.info("{}", text)`.
+
+### Queue and flush
+
+Up to 65,536 messages can wait in the queue.  When it is full, the call waits for a free place, so no message is lost.  You can change the limit, or drop new messages instead of waiting:
+
+```cpp
+logger.set_queue_limit(10'000, util::OverflowPolicy::DROP);
+logger.dropped_count(); // messages lost so far
+
+logger.flush(); // wait until all the messages so far are in the sinks
 ```
 
 ### Sinks and formats
@@ -123,7 +139,7 @@ logger.set_pattern("{level}: {message}{tags}");
 
 ### Tags and fields
 
-*Tags* are untyped key/value pairs (both strings) attached to a log record.  *Fields* are typed values (int, float, double, bool, string or `string_view`) that retain their type when output in JSON format.  Tags and fields are added fluently on the `LogEntryBuilder` returned by log calls:
+*Tags* are untyped key/value pairs (both strings) attached to a log record.  *Fields* are typed values (numbers, bool or text, string literals included) that retain their type when output in JSON format.  Tags and fields are added fluently on the `LogEntryBuilder` returned by log calls:
 
 ```cpp
 logger.info("User {} logged in", username)
@@ -138,7 +154,7 @@ WriLog merges tags from several sources in a defined order:
 
 1. **Global scope tags** – set once on the logger with `set_global_scope()` or `add_global_scope_tag()`.  They apply to all log records.
 2. **Static tags** – set with `tag()` on the logger itself; override global scope.
-3. **Scoped tags** – created via `with_scope()`; apply to all log calls within a lexical scope and override static tags.
+3. **Scoped tags** – created via `with_scope()`; apply to all log calls of the same thread within a lexical scope and override static tags.
 4. **Per‑message tags** – added on the log call; override all other tags.
 
 ### Sampling
@@ -161,7 +177,7 @@ You can also apply sampling to individual log calls using `.sample(rate)` or `.e
 
 ### RAII Profiling
 
-Profiling is implemented through a RAII class returned by `profile()`.  The timer captures the start time on construction and logs the elapsed time on destruction.  You can chain tags and fields on the timer just like on a log call.  Profiling messages include automatically added fields:
+A profile has a level, `INFO` if you do not choose it, and follows the same thresholds as the messages.  Profiling is implemented through a RAII class returned by `profile()`.  The timer captures the start time on construction and logs the elapsed time on destruction.  You can chain tags and fields on the timer just like on a log call.  Profiling messages include automatically added fields:
 
 | Field            | Description                                 |
 |------------------|---------------------------------------------|
@@ -184,9 +200,10 @@ An example of profiling a database query:
 The `logger_tests.cpp` file contains an extensive suite of unit tests covering high‑volume logging, concurrency, sampling, tag hierarchy, JSON formatting, structured fields, RAII profiling, exception integration and performance.  To build and run the tests:
 
 ```sh
-g++ -std=c++20 -pthread -O2 logger_tests.cpp -o logger_tests
-./logger_tests
+make run
 ```
+
+GitHub runs the same tests at each change, with GCC, Clang and Apple Clang, and also with the address, undefined behaviour and thread sanitizers.
 
 When executed, the test runner will shuffle and run all tests, reporting pass/fail status and timings.  The tests should all pass on a standards‑conformant C++20 compiler.
 

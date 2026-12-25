@@ -1,4 +1,5 @@
 #include "logger.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -6,6 +7,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -601,7 +603,7 @@ void test_sampling() {
         logger.info("Sampled message {}", i);
     }
     
-    std::this_thread::sleep_for(50ms);
+    logger.flush();
     int sampled_count = message_count.load();
     
     // Should be approximately 10% (allow some variance)
@@ -650,7 +652,7 @@ void test_per_message_sampling() {
     }
     
     // Random sampled messages (50% sampling)
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < 1000; ++i) {
         logger.info("Sampled message {}", i).sample(0.5);
     }
     
@@ -663,11 +665,11 @@ void test_per_message_sampling() {
     logger.shutdown();
     
     assert(normal_count.load() == 50);  // All normal messages should appear
-    assert(sampled_count.load() > 30 && sampled_count.load() < 70);  // ~50% of sampled
+    assert(sampled_count.load() > 400 && sampled_count.load() < 600);  // ~50%: the limits are 6 standard deviations away
     assert(every_nth_count.load() == 10); // Every 5th message out of 50
     
     std::cout << "  Normal messages: " << normal_count.load() << " out of 50" << std::endl;
-    std::cout << "  Random sampled: " << sampled_count.load() << " out of 100" << std::endl;
+    std::cout << "  Random sampled: " << sampled_count.load() << " out of 1000" << std::endl;
     std::cout << "  Every-nth sampled: " << every_nth_count.load() << " out of 50" << std::endl;
 }
 
@@ -695,7 +697,7 @@ void test_sampling_level_control() {
     }
     
     // Send ERROR messages (should be sampled)
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < 1000; ++i) {
         logger.error("Error message {}", i);
     }
     
@@ -703,10 +705,10 @@ void test_sampling_level_control() {
     logger.shutdown();
     
     assert(info_count.load() == 100); // All INFO messages should pass (below sampling level)
-    assert(error_count.load() > 5 && error_count.load() < 25); // ~10% of ERROR messages
+    assert(error_count.load() > 40 && error_count.load() < 160); // ~10%: the limits are 6 standard deviations away
     
     std::cout << "  INFO messages (no sampling): " << info_count.load() << " out of 100" << std::endl;
-    std::cout << "  ERROR messages (sampled): " << error_count.load() << " out of 100" << std::endl;
+    std::cout << "  ERROR messages (sampled): " << error_count.load() << " out of 1000" << std::endl;
 }
 
 void test_json_override_with_formats() {
@@ -1111,7 +1113,7 @@ void test_nested_profiling() {
     std::cout << "Testing nested RAII profiling..." << std::endl;
     
     OutputCapture capture;
-    Logger<LogLevel::INFO> logger("nested_profile");
+    Logger<LogLevel::DEBUG> logger("nested_profile");
     logger.add_sink(capture.get_sink(), FormatType::TEXT);
     
     {
@@ -1413,6 +1415,242 @@ void test_advanced_features_performance() {
               << " microseconds per message" << std::endl;
 }
 
+// ========== REGRESSION TESTS ==========
+
+void test_scoped_tags_stay_in_their_thread() {
+    std::cout << "Testing that scoped tags do not reach other threads..." << std::endl;
+    
+    OutputCapture capture;
+    Logger<LogLevel::INFO> logger("thread_scope");
+    logger.add_sink(capture.get_sink(), FormatType::TEXT);
+    
+    std::promise<void> scope_open, message_sent;
+    std::thread other([&] {
+        auto scope = logger.with_scope({{"user", "anna"}});
+        scope_open.set_value();
+        message_sent.get_future().wait();
+        logger.info("from the thread with the scope");
+    });
+    
+    scope_open.get_future().wait();
+    logger.info("from another thread");
+    logger.flush();
+    message_sent.set_value();
+    other.join();
+    logger.shutdown();
+    
+    auto messages = capture.get_messages();
+    assert(messages.size() == 2);
+    assert(messages[0].find("user=anna") == std::string::npos);
+    assert(messages[1].find("user=anna") != std::string::npos);
+}
+
+void test_scopes_with_the_same_tag() {
+    std::cout << "Testing nested scopes with the same tag..." << std::endl;
+    
+    OutputCapture capture;
+    Logger<LogLevel::INFO> logger("same_scope");
+    Logger<LogLevel::INFO> other_logger("other");
+    logger.add_sink(capture.get_sink(), FormatType::TEXT);
+    other_logger.add_sink(capture.get_sink(), FormatType::TEXT);
+    {
+        auto outer = logger.with_scope({{"key", "value"}});
+        {
+            auto inner = logger.with_scope({{"key", "value"}});
+        }
+        logger.info("outer scope is still open");
+        logger.flush();
+        other_logger.info("a scope belongs to one logger");
+        other_logger.flush();
+    }
+    logger.info("no scope");
+    logger.shutdown();
+    
+    auto messages = capture.get_messages();
+    assert(messages.size() == 3);
+    assert(messages[0].find("key=value") != std::string::npos);
+    assert(messages[1].find("key=value") == std::string::npos);
+    assert(messages[2].find("key=value") == std::string::npos);
+}
+
+void test_quotes_in_values() {
+    std::cout << "Testing quotes and special numbers in values..." << std::endl;
+    
+    OutputCapture json, csv;
+    Logger<LogLevel::INFO> logger("quotes, inc");
+    logger.add_sink(json.get_sink(), FormatType::JSON);
+    logger.add_sink(csv.get_sink(), FormatType::CSV);
+    
+    logger.info("x")
+          .field("text", "a\"b\\c\n")
+          .field("nan", std::numeric_limits<double>::quiet_NaN())
+          .tag("note", "d\"e");
+    logger.shutdown();
+    
+    const auto json_line = json.get_messages().at(0);
+    assert(json_line.find(R"("text":"a\"b\\c\n")") != std::string::npos);
+    assert(json_line.find(R"("nan":null)") != std::string::npos);
+    
+    const auto csv_line = csv.get_messages().at(0);
+    assert(csv_line.find(R"(,"quotes, inc",)") != std::string::npos);
+    assert(csv_line.find(R"(text=a""b)") != std::string::npos);
+    assert(csv_line.find(R"(note=d""e)") != std::string::npos);
+}
+
+void test_one_record_is_one_line() {
+    std::cout << "Testing that a text cannot create false lines..." << std::endl;
+    
+    OutputCapture capture;
+    Logger<LogLevel::INFO> logger("injection");
+    logger.add_sink(capture.get_sink(), FormatType::TEXT);
+    logger.set_pattern("{level} {message}{tags}");
+    
+    logger.info("first\nERROR false line").tag("tag", "a\r\nb").field("field", "\x1b[2J");
+    logger.info("only text: {}", "{tags} {level}").tag("a", "b");
+    logger.shutdown();
+    
+    auto messages = capture.get_messages();
+    assert(messages.size() == 2);
+    assert(messages[0] == R"(INFO first\nERROR false line {field=\x1b[2J, tag=a\r\nb})");
+    assert(messages[1] == "INFO only text: {tags} {level} {a=b}");
+}
+
+void test_profile_respects_levels() {
+    std::cout << "Testing that profile() respects the levels..." << std::endl;
+    
+    OutputCapture capture;
+    Logger<LogLevel::INFO> logger("profile_level");
+    logger.add_sink(capture.get_sink(), FormatType::TEXT);
+    
+    { auto timer = logger.profile("below the compile-time level", LogLevel::DEBUG); }
+    logger.set_level(LogLevel::ERROR);
+    { auto timer = logger.profile("below the runtime level", LogLevel::INFO); }
+    { auto timer = logger.profile("visible", LogLevel::ERROR); }
+    logger.shutdown();
+    
+    auto messages = capture.get_messages();
+    assert(messages.size() == 1);
+    assert(messages[0].find("visible") != std::string::npos);
+}
+
+void test_field_types() {
+    std::cout << "Testing the types that a field accepts..." << std::endl;
+    
+    OutputCapture capture;
+    Logger<LogLevel::INFO> logger("field_types");
+    logger.add_sink(capture.get_sink(), FormatType::JSON);
+    
+    const char* missing = nullptr;
+    {
+        std::string temporary = "a text that does not exist any more when it is written";
+        logger.info("types")
+              .field("literal", "Torino")
+              .field("view", std::string_view(temporary))
+              .field("missing", missing)
+              .field("size", temporary.size())
+              .field("long_long", -9'000'000'000LL)
+              .field("letter", 'x');
+        temporary.assign(temporary.size(), '#');
+    }
+    logger.shutdown();
+    
+    const auto line = capture.get_messages().at(0);
+    assert(line.find(R"("literal":"Torino")") != std::string::npos);
+    assert(line.find(R"("view":"a text that does)") != std::string::npos);
+    assert(line.find(R"("missing":"null")") != std::string::npos);
+    assert(line.find(R"("size":54)") != std::string::npos);
+    assert(line.find(R"("long_long":-9000000000)") != std::string::npos);
+    assert(line.find(R"("letter":"x")") != std::string::npos);
+}
+
+void test_flush() {
+    std::cout << "Testing flush()..." << std::endl;
+    
+    OutputCapture capture;
+    Logger<LogLevel::INFO> logger("flush");
+    logger.add_sink([sink = capture.get_sink()](const std::string& line) {
+        std::this_thread::sleep_for(1ms);
+        sink(line);
+    }, FormatType::TEXT);
+    
+    for (int i = 0; i < 20; ++i) logger.info("message {}", i);
+    logger.flush();
+    assert(capture.size() == 20);
+    
+    logger.shutdown();
+    logger.flush(); // Nothing to wait for
+    logger.info("too late");
+    assert(capture.size() == 20);
+    assert(logger.dropped_count() == 1);
+}
+
+void test_queue_limit() {
+    std::cout << "Testing the queue limit..." << std::endl;
+    
+    constexpr int MESSAGE_COUNT = 200;
+    for (auto policy : {OverflowPolicy::BLOCK, OverflowPolicy::DROP}) {
+        OutputCapture capture;
+        Logger<LogLevel::INFO> logger("limit");
+        logger.set_queue_limit(10, policy);
+        logger.add_sink([&, sink = capture.get_sink()](const std::string& line) {
+            std::this_thread::sleep_for(100us);
+            sink(line);
+        }, FormatType::TEXT);
+        
+        for (int i = 0; i < MESSAGE_COUNT; ++i) logger.info("message {}", i);
+        logger.shutdown();
+        
+        // Every message is either written or counted
+        assert(capture.size() + logger.dropped_count() == MESSAGE_COUNT);
+        assert((logger.dropped_count() == 0) == (policy == OverflowPolicy::BLOCK));
+    }
+}
+
+void test_sink_that_logs() {
+    std::cout << "Testing a sink that uses the same logger with a full queue..." << std::endl;
+    
+    Logger<LogLevel::INFO> logger("reentrant");
+    logger.set_queue_limit(1);
+    std::atomic<int> count{0};
+    logger.add_sink([&](const std::string& line) {
+        ++count;
+        if (line.find("again") == std::string::npos) {
+            logger.info("again").tag("a", "b");
+            logger.info("again");
+            logger.flush();
+        }
+    }, FormatType::TEXT);
+    
+    for (int i = 0; i < 50; ++i) logger.info("message");
+    logger.flush();
+    logger.flush();
+    logger.shutdown();
+    assert(count == 150);
+}
+
+void test_configuration_while_logging() {
+    std::cout << "Testing changes of configuration while other threads log..." << std::endl;
+    
+    Logger<LogLevel::INFO> logger("configuration");
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&logger] {
+            for (int i = 0; i < 500; ++i) {
+                auto scope = logger.with_scope({{"i", std::to_string(i)}});
+                logger.info("message {}", i).tag("a", "b");
+            }
+        });
+    }
+    for (int i = 0; i < 100; ++i) {
+        logger.set_sampling(SamplingConfig(SamplingType::RANDOM, 0.5));
+        logger.set_queue_limit(10 + i);
+        logger.set_level(i % 2 ? LogLevel::INFO : LogLevel::WARN);
+        logger.tag("round", std::to_string(i));
+    }
+    logger.shutdown(); // The threads that still log must not wait for ever
+    for (auto& thread : threads) thread.join();
+}
+
 // ========== MAIN TEST RUNNER ==========
 
 int main() {
@@ -1459,7 +1697,19 @@ int main() {
         
         // Integration Tests
         {"All Features Together", test_all_features_together},
-        {"Advanced Features Performance", test_advanced_features_performance}
+        {"Advanced Features Performance", test_advanced_features_performance},
+        
+        // Regression Tests
+        {"Scoped Tags Stay in Their Thread", test_scoped_tags_stay_in_their_thread},
+        {"Scopes with the Same Tag", test_scopes_with_the_same_tag},
+        {"Quotes in Values", test_quotes_in_values},
+        {"One Record Is One Line", test_one_record_is_one_line},
+        {"Profile Respects Levels", test_profile_respects_levels},
+        {"Field Types", test_field_types},
+        {"Flush", test_flush},
+        {"Queue Limit", test_queue_limit},
+        {"Sink That Logs", test_sink_that_logs},
+        {"Configuration While Logging", test_configuration_while_logging}
     };
     
     int passed = 0;
