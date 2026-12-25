@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tests:
     name: ${{ matrix.name }}
@@ -26,4 +30,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: make CXX="${{ matrix.cxx }}" CXXFLAGS="${{ matrix.flags }}"
-      - run: make run CXX="${{ matrix.cxx }}" CXXFLAGS="${{ matrix.flags }}"
+      # The loggers write to stderr, also a line of 1 MB that GitHub takes minutes to show:
+      # keep it in a file, and show its end only when something fails
+      - run: ./logger_tests 2> errors.log || { tail -n 80 errors.log | cut -c 1-300; exit 1; }
